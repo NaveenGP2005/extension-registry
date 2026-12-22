@@ -4,8 +4,8 @@ the runtimeconditions/extensions repository.
 It finds extension definitions the same way the main site does: release files
 under catalog/<namespace>/<name>/releases/<version>/ and definition files
 directly under catalog/<namespace>/<name>/. The package catalog
-(tooling/extension-bindings/packages.yaml) says which Go, Python, TypeScript
-and Java packages are generated from which extension version.
+(tooling/extension-bindings/packages.yaml) says which Go, Python, TypeScript,
+Java and Rust packages are generated from which extension version.
 
 The output has no timestamps, so the same input always gives the same file.
 """
@@ -27,9 +27,18 @@ import yaml
 
 SCHEMA_VERSION = 1
 EXPECTED_HOST = "runtimeconditions.io"
+DEFAULT_REPOSITORY = "https://github.com/runtimeconditions/extensions"
 DEFINITION_KIND = "RuntimeConditionsExtensionDefinition"
 PACKAGE_CATALOG = Path("tooling/extension-bindings/packages.yaml")
-LANGUAGES = ("go", "python", "typescript", "java")
+LANGUAGES = ("go", "python", "typescript", "java", "rust")
+SUPPORTED_PUBLICATION_MODES = ("github-tag", "registry")
+SUPPORTED_REGISTRY_IDS = ("pypi", "npm", "maven-central", "crates-io")
+DEFAULT_REGISTRY_IDS = {
+    "python": "pypi",
+    "typescript": "npm",
+    "java": "maven-central",
+    "rust": "crates-io",
+}
 BINDING_MANIFEST = "runtimeconditions.bindings.yaml"
 ID_PATH = re.compile(r"^/extensions/([^/]+)/([^/]+)/([^/]+)/runtimeconditions\.extension\.yaml$")
 SEMVER = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
@@ -138,18 +147,56 @@ def summarize_spec(spec: dict) -> dict:
     }
 
 
-def registry_url(language: str, coordinate: str, version: str) -> str:
-    """Where the published package is listed for this language."""
-    if language == "go":
-        return f"https://pkg.go.dev/{coordinate}@v{version}"
-    if language == "python":
+def crates_index_url(coordinate: str) -> str:
+    """Cargo Sparse Index URL for a crate name on crates.io."""
+    low = coordinate.lower()
+    if not low:
+        raise RegistryError("crate name cannot be empty")
+    length = len(low)
+    if length == 1:
+        prefix = "1"
+    elif length == 2:
+        prefix = "2"
+    elif length == 3:
+        prefix = f"3/{low[0]}"
+    else:
+        prefix = f"{low[:2]}/{low[2:4]}"
+    return f"https://index.crates.io/{prefix}/{low}"
+
+
+def registry_url(
+    language: str,
+    coordinate: str,
+    version: str,
+    *,
+    publication_mode: str | None = None,
+    registry_id: str | None = None,
+    source_directory: str | None = None,
+    repository: str | None = None,
+) -> str:
+    """Where the published package is listed for this target."""
+    if publication_mode is None:
+        publication_mode = "github-tag" if language == "go" else "registry"
+    if publication_mode == "github-tag":
+        if language == "go":
+            return f"https://pkg.go.dev/{coordinate}@v{version}"
+        repo = (repository or DEFAULT_REPOSITORY).rstrip("/")
+        directory = (source_directory or "").strip("/")
+        tag = f"{directory}/v{version}" if directory else f"v{version}"
+        return f"{repo}/tree/{tag}"
+    if publication_mode != "registry":
+        raise RegistryError(f"unsupported publicationMode {publication_mode!r}")
+    effective_registry_id = DEFAULT_REGISTRY_IDS.get(language) if registry_id is None else registry_id
+    if effective_registry_id == "pypi":
         return f"https://pypi.org/project/{coordinate}/{version}/"
-    if language == "typescript":
+    if effective_registry_id == "npm":
         return f"https://www.npmjs.com/package/{coordinate}/v/{version}"
-    if language == "java":
+    if effective_registry_id == "maven-central":
         group, artifact = coordinate.split(":", 1)
         return f"https://central.sonatype.com/artifact/{group}/{artifact}/{version}"
-    raise RegistryError(f"unknown package language {language!r}")
+    if effective_registry_id == "crates-io":
+        return f"https://crates.io/crates/{coordinate}/{version}"
+    raise RegistryError(f"unsupported registryId {effective_registry_id!r}")
 
 
 def relative_if_exists(root: Path, path: Path) -> str | None:
@@ -170,6 +217,26 @@ def load_targets(root: Path) -> list[dict]:
         for language in LANGUAGES:
             target = (package.get("languages") or {}).get(language)
             if target:
+                publication_mode = str(
+                    target.get("publicationMode") or ("github-tag" if language == "go" else "registry")
+                )
+                if publication_mode not in SUPPORTED_PUBLICATION_MODES:
+                    raise RegistryError(
+                        f"{PACKAGE_CATALOG}: package {key!r} language {language!r} has unsupported "
+                        f"publicationMode {publication_mode!r}"
+                    )
+                raw_registry_id = target.get("registryId")
+                if raw_registry_id is not None:
+                    registry_id = str(raw_registry_id)
+                elif publication_mode == "registry":
+                    registry_id = DEFAULT_REGISTRY_IDS.get(language)
+                else:
+                    registry_id = None
+                if publication_mode == "registry" and registry_id not in SUPPORTED_REGISTRY_IDS:
+                    raise RegistryError(
+                        f"{PACKAGE_CATALOG}: package {key!r} language {language!r} has unsupported "
+                        f"registryId {registry_id!r}"
+                    )
                 targets.append(
                     {
                         "key": key,
@@ -178,6 +245,8 @@ def load_targets(root: Path) -> list[dict]:
                         "version": str(target["version"]),
                         "sourceDirectory": str(target["sourceDirectory"]).rstrip("/"),
                         "rootExtension": extension_id,
+                        "publicationMode": publication_mode,
+                        "registryId": registry_id,
                     }
                 )
     return targets
@@ -256,8 +325,8 @@ def package_history(
     """Package versions and the extension version each was generated from.
 
     Every generated package carries runtimeconditions.bindings.yaml, which
-    names the package version and the extension id. A Go release tag holds
-    exactly what was published, so tags decide Go versions. Otherwise the
+    names the package version and the extension id. A github-tag release holds
+    exactly what was published, so tags decide those versions. Otherwise the
     git history decides, and for each version the newest commit wins.
     """
     by_directory = {target["sourceDirectory"]: target for target in targets}
@@ -283,11 +352,14 @@ def package_history(
             if target:
                 changes.append((commit, line, target))
 
-    # Go tags first: the tagged files are what was published.
+    # GitHub-tag targets first: the tagged files are what was published.
     tagged: list[tuple[str, str, dict]] = []
     for tag in sorted(tags or ()):
         for directory, target in by_directory.items():
-            if target["language"] == "go" and tag.startswith(f"{directory}/v"):
+            publication_mode = target.get("publicationMode") or (
+                "github-tag" if target["language"] == "go" else "registry"
+            )
+            if publication_mode == "github-tag" and tag.startswith(f"{directory}/v"):
                 path = next(
                     (path for commit, path, item in changes if item is target),
                     f"{directory}/{BINDING_MANIFEST}",
@@ -338,17 +410,19 @@ def fetch_url(url: str) -> tuple[int, str] | None:
         return None
 
 
-def registry_versions(language: str, coordinate: str, fetch=fetch_url) -> set[str] | None:
-    """Versions a public registry lists for a package, or None when it cannot be asked."""
-    if language == "python":
+def registry_versions(registry_id: str, coordinate: str, fetch=fetch_url) -> set[str] | None:
+    """Versions a public registry lists for a package, or None when the lookup fails."""
+    if registry_id == "pypi":
         url = f"https://pypi.org/pypi/{coordinate}/json"
-    elif language == "typescript":
+    elif registry_id == "npm":
         url = "https://registry.npmjs.org/" + coordinate.replace("/", "%2f")
-    elif language == "java":
+    elif registry_id == "maven-central":
         group, artifact = coordinate.split(":", 1)
         url = f"https://repo1.maven.org/maven2/{group.replace('.', '/')}/{artifact}/maven-metadata.xml"
+    elif registry_id == "crates-io":
+        url = crates_index_url(coordinate)
     else:
-        return None
+        raise RegistryError(f"unsupported registryId {registry_id!r}")
     response = fetch(url)
     if response is None:
         return None
@@ -358,17 +432,28 @@ def registry_versions(language: str, coordinate: str, fetch=fetch_url) -> set[st
     if status != 200:
         return None
     try:
-        if language == "python":
+        if registry_id == "pypi":
             return set(json.loads(body).get("releases", {}))
-        if language == "typescript":
+        if registry_id == "npm":
             return set(json.loads(body).get("versions", {}))
+        if registry_id == "crates-io":
+            versions: set[str] = set()
+            for line in body.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                entry = json.loads(line)
+                if not isinstance(entry, dict) or not isinstance(entry.get("vers"), str):
+                    return None
+                versions.add(entry["vers"])
+            return versions or None
         return set(re.findall(r"<version>([^<]+)</version>", body))
     except ValueError:
         return None
 
 
-def go_versions(tags: set[str] | None, source_directory: str) -> set[str] | None:
-    """Go modules are published by tags such as bindings/aws-s3/go/v0.2.0."""
+def tag_versions(tags: set[str] | None, source_directory: str) -> set[str] | None:
+    """Tag-published packages are released by tags such as bindings/aws-s3/go/v0.2.0."""
     if tags is None:
         return None
     prefix = f"{source_directory}/v"
@@ -379,6 +464,7 @@ def load_packages(
     root: Path,
     catalog_ids: set[str],
     *,
+    repository: str | None = None,
     history: bool = True,
     check_registries: bool = False,
     fetch=fetch_url,
@@ -401,9 +487,9 @@ def load_packages(
     if check_registries:
         with ThreadPoolExecutor(max_workers=8) as pool:
             futures = {
-                index: pool.submit(registry_versions, target["language"], target["coordinate"], fetch)
+                index: pool.submit(registry_versions, target["registryId"], target["coordinate"], fetch)
                 for index, target in enumerate(targets)
-                if target["language"] != "go"
+                if target["publicationMode"] == "registry"
             }
             published_by_target = {index: future.result() for index, future in futures.items()}
 
@@ -421,8 +507,8 @@ def load_packages(
         }
         candidates.setdefault(target["rootExtension"], {})[target["version"]] = current
 
-        if language == "go":
-            published = go_versions(tags, target["sourceDirectory"])
+        if target["publicationMode"] == "github-tag":
+            published = tag_versions(tags, target["sourceDirectory"])
         else:
             published = published_by_target.get(index)
 
@@ -440,7 +526,15 @@ def load_packages(
                     {"version": item["version"], "published": flag} for item, flag in zip(ordered, flags)
                 ],
                 "sourceDirectory": target["sourceDirectory"],
-                "registryUrl": registry_url(language, target["coordinate"], chosen["version"]),
+                "registryUrl": registry_url(
+                    language,
+                    target["coordinate"],
+                    chosen["version"],
+                    publication_mode=target["publicationMode"],
+                    registry_id=target["registryId"],
+                    source_directory=target["sourceDirectory"],
+                    repository=repository,
+                ),
                 "readme": chosen["readme"],
                 "readmeCommit": chosen["commit"],
             }
@@ -477,7 +571,12 @@ def build(
     documents = [(path, read_yaml(path)) for path in paths]
     definition_ids = {str((document.get("metadata") or {}).get("id", "")) for _, document in documents}
     packages, catalog_ids = load_packages(
-        root, definition_ids, history=history, check_registries=check_registries, fetch=fetch
+        root,
+        definition_ids,
+        repository=repository,
+        history=history,
+        check_registries=check_registries,
+        fetch=fetch,
     )
     extensions: dict[str, dict] = {}
     seen_ids: dict[str, str] = {}
@@ -551,13 +650,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True, help="where to write registry.json")
     parser.add_argument(
         "--repository",
-        default="https://github.com/runtimeconditions/extensions",
+        default=DEFAULT_REPOSITORY,
         help="repository URL recorded in the output",
     )
     parser.add_argument(
         "--check-registries",
         action="store_true",
-        help="ask PyPI, npm and Maven Central which package versions are published",
+        help="ask PyPI, npm, Maven Central and crates.io which package versions are published",
     )
     args = parser.parse_args(argv)
     try:
