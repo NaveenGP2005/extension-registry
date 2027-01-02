@@ -69,8 +69,8 @@ tags; a shallow clone only gets today's packages.
 
 With `--check-registries` the script asks PyPI, npm, Maven Central and crates.io which
 versions exist. Each language then shows the newest published version, and a
-generated version that is not published yet is marked as such. Tag-published
-packages (such as Go) are always checked against their tags.
+generated version that is not published yet is marked as such. Go is always
+checked against its tags.
 
 The file has no timestamps, so the same extensions commit and registry
 answers always give the same output. The commit it was built from is in

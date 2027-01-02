@@ -26,8 +26,6 @@ packages:
         coordinate: runtimeconditions-demo-queue
         version: 0.1.0
         sourceDirectory: bindings/demo-queue/rust
-        publicationMode: registry
-        registryId: crates-io
 """
 
 
@@ -273,61 +271,6 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(older["packages"]["rust"]["version"], "0.0.1")
         self.assertEqual(older["packages"]["rust"]["published"], True)
 
-    def test_load_targets_defaults_and_carries_publication_metadata(self):
-        targets = {target["language"]: target for target in build_registry.load_targets(self.root)}
-        self.assertEqual(targets["go"]["publicationMode"], "github-tag")
-        self.assertIsNone(targets["go"]["registryId"])
-        self.assertEqual(targets["java"]["publicationMode"], "registry")
-        self.assertEqual(targets["java"]["registryId"], "maven-central")
-        self.assertEqual(targets["rust"]["publicationMode"], "registry")
-        self.assertEqual(targets["rust"]["registryId"], "crates-io")
-
-    def test_rust_github_tag_uses_tags_without_fetching_registry(self):
-        self.write(
-            "tooling/extension-bindings/packages.yaml",
-            PACKAGES.replace("publicationMode: registry\n        registryId: crates-io", "publicationMode: github-tag"),
-        )
-        self.git("tag", "bindings/demo-queue/rust/v0.0.1", "HEAD~2")
-        seen = []
-
-        def fake_fetch(url):
-            seen.append(url)
-            return self.fetch(url)
-
-        registry = build_registry.build(self.root, check_registries=True, fetch=fake_fetch)
-        latest, older = self.extension(registry, "demo/queue")["versions"]
-        self.assertEqual(older["packages"]["rust"]["version"], "0.0.1")
-        self.assertEqual(older["packages"]["rust"]["published"], True)
-        self.assertEqual(older["packages"]["rust"]["readmeCommit"], "bindings/demo-queue/rust/v0.0.1")
-        self.assertEqual(
-            older["packages"]["rust"]["registryUrl"],
-            "https://github.com/runtimeconditions/extensions/tree/bindings/demo-queue/rust/v0.0.1",
-        )
-        self.assertNotIn("crates.io", older["packages"]["rust"]["registryUrl"])
-        self.assertEqual(latest["packages"]["rust"]["version"], "0.1.0")
-        self.assertEqual(latest["packages"]["rust"]["published"], False)
-        self.assertIsNone(latest["packages"]["rust"]["readmeCommit"])
-        self.assertEqual(
-            latest["packages"]["rust"]["registryUrl"],
-            "https://github.com/runtimeconditions/extensions/tree/bindings/demo-queue/rust/v0.1.0",
-        )
-        self.assertFalse(any("index.crates.io" in url for url in seen))
-
-    def test_load_targets_rejects_unknown_publication_mode_or_registry_id(self):
-        self.write(
-            "tooling/extension-bindings/packages.yaml",
-            PACKAGES.replace("publicationMode: registry", "publicationMode: custom-mode"),
-        )
-        with self.assertRaisesRegex(build_registry.RegistryError, "unsupported publicationMode"):
-            build_registry.load_targets(self.root)
-
-        self.write(
-            "tooling/extension-bindings/packages.yaml",
-            PACKAGES.replace("registryId: crates-io", "registryId: private-crates"),
-        )
-        with self.assertRaisesRegex(build_registry.RegistryError, "unsupported registryId"):
-            build_registry.load_targets(self.root)
-
     def test_crates_index_url_prefixes_and_case_normalization(self):
         cases = [
             ("a", "https://index.crates.io/1/a"),
@@ -342,43 +285,14 @@ class HistoryTest(unittest.TestCase):
         for name, expected in cases:
             with self.subTest(name=name):
                 self.assertEqual(build_registry.crates_index_url(name), expected)
+        with self.assertRaises(build_registry.RegistryError):
+            build_registry.crates_index_url("")
 
     def test_registry_url_for_rust(self):
         self.assertEqual(
-            build_registry.registry_url(
-                "rust",
-                "runtimeconditions-aws-s3",
-                "0.3.0",
-                publication_mode="registry",
-                registry_id="crates-io",
-            ),
+            build_registry.registry_url("rust", "runtimeconditions-aws-s3", "0.3.0"),
             "https://crates.io/crates/runtimeconditions-aws-s3/0.3.0",
         )
-        self.assertEqual(
-            build_registry.registry_url(
-                "rust",
-                "runtimeconditions-aws-s3",
-                "0.3.0",
-                publication_mode="github-tag",
-                source_directory="bindings/aws-s3/rust",
-            ),
-            "https://github.com/runtimeconditions/extensions/tree/bindings/aws-s3/rust/v0.3.0",
-        )
-        with self.assertRaisesRegex(build_registry.RegistryError, "unsupported registryId"):
-            build_registry.registry_url(
-                "rust",
-                "runtimeconditions-aws-s3",
-                "0.3.0",
-                publication_mode="registry",
-                registry_id="private-crates",
-            )
-        with self.assertRaisesRegex(build_registry.RegistryError, "unsupported publicationMode"):
-            build_registry.registry_url(
-                "rust",
-                "runtimeconditions-aws-s3",
-                "0.3.0",
-                publication_mode="custom-mode",
-            )
 
     def test_without_registry_checks_published_is_unknown(self):
         registry = build_registry.build(self.root)
@@ -388,14 +302,14 @@ class HistoryTest(unittest.TestCase):
         self.assertIsNone(rust["published"])
 
     def test_registry_answers(self):
-        self.assertEqual(build_registry.registry_versions("pypi", "x", lambda url: (404, "")), set())
-        self.assertIsNone(build_registry.registry_versions("pypi", "x", lambda url: (500, "")))
+        self.assertEqual(build_registry.registry_versions("python", "x", lambda url: (404, "")), set())
+        self.assertIsNone(build_registry.registry_versions("python", "x", lambda url: (500, "")))
         self.assertEqual(
-            build_registry.registry_versions("npm", "@scope/x", lambda url: (200, '{"versions": {"1.0.0": {}}}')),
+            build_registry.registry_versions("typescript", "@scope/x", lambda url: (200, '{"versions": {"1.0.0": {}}}')),
             {"1.0.0"},
         )
         seen = []
-        build_registry.registry_versions("npm", "@scope/x", lambda url: seen.append(url))
+        build_registry.registry_versions("typescript", "@scope/x", lambda url: seen.append(url))
         self.assertEqual(seen, ["https://registry.npmjs.org/@scope%2fx"])
 
         ndjson = (
@@ -411,18 +325,16 @@ class HistoryTest(unittest.TestCase):
             return 200, ndjson
 
         self.assertEqual(
-            build_registry.registry_versions("crates-io", "MyCrate", rust_fetch),
+            build_registry.registry_versions("rust", "MyCrate", rust_fetch),
             {"0.1.0", "0.2.0"},
         )
         self.assertEqual(rust_seen, ["https://index.crates.io/my/cr/mycrate"])
-        self.assertEqual(build_registry.registry_versions("crates-io", "demo", lambda url: (404, "")), set())
-        self.assertIsNone(build_registry.registry_versions("crates-io", "demo", lambda url: (500, "")))
-        self.assertIsNone(build_registry.registry_versions("crates-io", "demo", lambda url: (200, "")))
-        self.assertIsNone(build_registry.registry_versions("crates-io", "demo", lambda url: (200, "  \n\t\n")))
-        self.assertIsNone(build_registry.registry_versions("crates-io", "demo", lambda url: (200, "not-json\n")))
-        self.assertIsNone(build_registry.registry_versions("crates-io", "demo", lambda url: (200, '{"name":"demo"}\n')))
-        with self.assertRaisesRegex(build_registry.RegistryError, "unsupported registryId"):
-            build_registry.registry_versions("private-crates", "demo", lambda url: (200, ""))
+        self.assertEqual(build_registry.registry_versions("rust", "demo", lambda url: (404, "")), set())
+        self.assertIsNone(build_registry.registry_versions("rust", "demo", lambda url: (500, "")))
+        self.assertIsNone(build_registry.registry_versions("rust", "demo", lambda url: (200, "")))
+        self.assertIsNone(build_registry.registry_versions("rust", "demo", lambda url: (200, "  \n\t\n")))
+        self.assertIsNone(build_registry.registry_versions("rust", "demo", lambda url: (200, "not-json\n")))
+        self.assertIsNone(build_registry.registry_versions("rust", "demo", lambda url: (200, '{"name":"demo"}\n')))
 
 
 if __name__ == "__main__":
